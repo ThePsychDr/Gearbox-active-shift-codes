@@ -199,3 +199,5 @@ Runs on macOS, Windows, and Linux. No platform-specific setup required — just 
 ## License
 
 Personal use. Not affiliated with Gearbox Software or 2K Games. SHiFT is a trademark of Gearbox Software, LLC.
+
+Free forever — if this saved you from hunting dead codes, you can leave a tip on [Ko-fi](https://ko-fi.com/thepsychdr).
