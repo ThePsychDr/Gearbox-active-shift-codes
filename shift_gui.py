@@ -317,6 +317,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     body {
       margin: 0;

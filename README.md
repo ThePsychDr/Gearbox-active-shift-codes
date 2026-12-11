@@ -4,6 +4,8 @@ A lightweight Python tool that scrapes **33 curated gaming sources across 6 Bord
 
 Includes a **zero-dependency local web GUI** (`--gui` or double-click launcher) alongside the classic CLI and interactive menu.
 
+![SHiFT Code Finder — Borderlands 4 Active Codes](docs/shift-gui-bl4.png)
+
 ## Supported Games
 
 | Flag | Game | Configured Sources |
@@ -111,7 +113,9 @@ Flags combine freely — for example, `python3 shift_codes.py bl4 --json --copy 
 
 ## Auto-Redeem (Optional)
 
-The GUI Auto-Redeem drawer or CLI `--redeem` flag submits active codes directly to `shift.gearboxsoftware.com` using your session cookies and CSRF tokens.
+The GUI Auto-Redeem drawer (collapsed and opt-in by default) or CLI `--redeem` flag submits active codes directly to `shift.gearboxsoftware.com` using your session cookies and CSRF tokens.
+
+![SHiFT Code Finder — Optional Auto-Redeem Drawer](docs/shift-gui-redeem.png)
 
 ### Authentication Order
 
