@@ -5,6 +5,7 @@ shift_codes.py — Find all active SHiFT codes for every Borderlands game.
 One file. No browser needed. Just run it.
 
   python3 shift_codes.py           # Interactive menu
+  python3 shift_codes.py --gui     # Launch local web GUI
   python3 shift_codes.py --auto    # Skip menu, scrape all games
   python3 shift_codes.py bl4       # Skip menu, just Borderlands 4
   python3 shift_codes.py --redeem  # Skip menu, scrape + redeem
@@ -179,38 +180,71 @@ PLATFORMS = ["steam", "epic", "xbox", "playstation", "nintendo"]
 
 # ── Expired detection ─────────────────────────────────────────────
 
-EXPIRED_WORDS = ["expired", "no longer", "inactive", "invalid", "removed", "ended",
-                  "not available", "unavailable", "redeemed", "past codes", "old codes",
-                  "previous codes", "historical"]
-EXPIRED_CSS_CLASSES = ["expired", "inactive", "disabled", "old", "past", "strikethrough",
-                       "crossed-out", "line-through", "unavailable", "invalid"]
+EXPIRED_WORDS = [
+    "expired", "no longer", "inactive", "invalid", "removed", "ended",
+    "not available", "unavailable", "already redeemed", "claimed out",
+    "past codes", "old codes", "previous codes", "historical",
+]
+EXPIRED_HEADING_WORDS = [
+    "expired", "inactive", "past codes", "old codes", "previous codes", "archive",
+]
+EXPIRED_CSS_CLASSES = [
+    "expired", "inactive", "strikethrough", "crossed-out", "line-through",
+    "unavailable", "invalid",
+]
+EXPIRED_CLASS_RE = re.compile(
+    r"(?:^|[-_])(expired|inactive|strikethrough|crossed[-_]?out|line[-_]?through|unavailable|invalid)(?:$|[-_])",
+    re.I,
+)
+_BLOCK_STOP_TAGS = frozenset({"body", "html", "main", "article"})
+_WIDE_CONTAINER_TAGS = frozenset({
+    "body", "html", "main", "article", "section", "table", "tbody", "ul", "ol",
+})
 
 def _context_expired(tag):
     """Check whether a code tag appears in an 'expired' context via DOM inspection."""
     ctx = ""
-    # Check surrounding text: parent, grandparent, and preceding siblings too
+    # Check immediate enclosing inline/row container (never full-page/table wrappers)
     for anc in [tag.parent, getattr(tag.parent, "parent", None)]:
-        if anc:
+        if anc and anc.name not in _WIDE_CONTAINER_TAGS:
             ctx += " " + anc.get_text(" ", strip=True).lower()
-    # Also check text BEFORE this tag (e.g., "Expired:" label preceding the code)
-    for sib in tag.find_all_previous(string=True, limit=3):
+    # Also check nearby text BEFORE/AFTER this tag (e.g., "Expired:" label)
+    for sib in tag.find_all_previous(string=True, limit=2):
         ctx += " " + sib.strip().lower()
-    for sib in tag.find_all_next(string=True, limit=3):
+    for sib in tag.find_all_next(string=True, limit=2):
         ctx += " " + sib.strip().lower()
-    # Check strikethrough / line-through / expired CSS classes on any ancestor
+
+    # Check strikethrough / line-through / expired CSS classes on nearby ancestors
+    # (stop before body/html/main/article so site-wide WP classes like 'disabled' don't trigger)
+    depth = 0
     for p in tag.parents:
+        if p.name in _BLOCK_STOP_TAGS:
+            break
         if p.name in ("s", "del", "strike"):
             return True
-        style = p.get("style", "")
+        style = (p.get("style") or "").lower()
         if "line-through" in style or "text-decoration: line" in style:
             return True
-        cls = " ".join(p.get("class", []))
-        if any(ec in cls for ec in EXPIRED_CSS_CLASSES):
-            return True
+        for cls_tok in (p.get("class") or []):
+            if EXPIRED_CLASS_RE.search(cls_tok):
+                return True
         # Check data attributes (some sites use data-status="expired")
-        for attr_val in p.attrs.values():
+        for attr_k, attr_val in p.attrs.items():
+            if attr_k in ("class", "style"):
+                continue
             if isinstance(attr_val, str) and "expired" in attr_val.lower():
                 return True
+        depth += 1
+        if depth >= 5:
+            break
+
+    # Check nearest preceding section heading (e.g. <h2>Expired SHiFT Codes</h2>)
+    heading = tag.find_previous(["h1", "h2", "h3", "h4"])
+    if heading:
+        htxt = heading.get_text(" ", strip=True).lower()
+        if any(w in htxt for w in EXPIRED_HEADING_WORDS):
+            return True
+
     return any(w in ctx for w in EXPIRED_WORDS)
 
 # ── HTTP helpers ─────────────────────────────────────────────────
@@ -227,7 +261,7 @@ def _fetch_with_retry(session, url, retries=MAX_RETRIES):
     last_err = None
     for attempt in range(1 + retries):
         try:
-            r = session.get(url, timeout=15)
+            r = session.get(url, timeout=10)
             r.raise_for_status()
             return r
         except requests.exceptions.HTTPError as e:
@@ -241,10 +275,11 @@ def _fetch_with_retry(session, url, retries=MAX_RETRIES):
             raise
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             last_err = e
-            if attempt < retries:
+            if attempt < min(retries, 1):
                 time.sleep(delay)
                 delay *= 2
                 continue
+            break
     raise last_err
 
 # ── Cache helpers ────────────────────────────────────────────────
@@ -305,8 +340,30 @@ def _is_redeemed(history, code, platform):
 
 # ── Scraper ───────────────────────────────────────────────────────
 
-def _scrape_url(session, url, use_cache=False):
-    """Scrape a single URL and return (active_codes, expired_codes, domain, error)."""
+def _extract_codes_from_html(html):
+    """Parse HTML and return (active_ordered_list, expired_set)."""
+    soup = BeautifulSoup(html, "lxml")
+    for junk in soup(["script", "style", "nav", "footer", "header"]):
+        junk.decompose()
+
+    active_ordered = []
+    active_seen = set()
+    expired = set()
+    for node in soup.find_all(string=CODE_RE):
+        for m in CODE_RE.finditer(str(node)):
+            code = m.group(1).upper()
+            if _context_expired(node):
+                expired.add(code)
+            elif code not in active_seen:
+                active_seen.add(code)
+                active_ordered.append(code)
+    # Remove any code also flagged expired on the same page
+    if expired:
+        active_ordered = [c for c in active_ordered if c not in expired]
+    return active_ordered, expired
+
+def _scrape_url_ordered(session, url, use_cache=False):
+    """Scrape a single URL and return (active_ordered_list, expired_set, domain, error)."""
     domain = url.split("/")[2]
     try:
         html = None
@@ -318,66 +375,136 @@ def _scrape_url(session, url, use_cache=False):
             if use_cache:
                 _set_cache(url, html)
 
-        soup = BeautifulSoup(html, "lxml")
-        for junk in soup(["script", "style", "nav", "footer", "header"]):
-            junk.decompose()
-
-        active, expired = set(), set()
-        for node in soup.find_all(string=CODE_RE):
-            for m in CODE_RE.finditer(str(node)):
-                code = m.group(1).upper()
-                if _context_expired(node):
-                    expired.add(code)
-                else:
-                    active.add(code)
-        return active, expired, domain, None
+        active_ordered, expired = _extract_codes_from_html(html)
+        return active_ordered, expired, domain, None
     except Exception as e:
         err_type = type(e).__name__
-        return set(), set(), domain, err_type
+        return [], set(), domain, err_type
 
-SOURCE_CAP = 40  # Sources returning more codes than this are "historical dumps"
+def _scrape_url(session, url, use_cache=False):
+    """Scrape a single URL and return (active_codes_set, expired_codes_set, domain, error)."""
+    active_ordered, expired, domain, err = _scrape_url_ordered(session, url, use_cache=use_cache)
+    return set(active_ordered), expired, domain, err
 
-def scrape_game(key, session, use_cache=False):
+SOURCE_CAP = 40      # Sources returning more codes than this are "historical dumps"
+DUMP_ONLY_CAP = 15   # Safety cap when ONLY dump sources return codes (curated = 0)
+
+def scrape_game_detailed(key, session, use_cache=False, on_source=None):
+    """Scrape all sources for a game and return structured details + stats."""
     cfg = GAMES[key]
     all_active, all_expired = set(), set()
-    source_counts = {}  # code -> number of sources that list it as active
-    curated_codes = set()  # codes found on sources returning ≤ SOURCE_CAP codes
+    source_counts = {}      # code -> number of sources that list it as active
+    curated_codes = set()   # codes found on sources returning <= SOURCE_CAP codes
+    first_seen_rank = {}    # code -> earliest rank on page (preserves newest-first order)
+    source_reports = []
+    sources_ok = 0
+    sources_failed = 0
+    had_dump_source = False
 
     futures = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         for url in cfg["sources"]:
-            f = pool.submit(_scrape_url, session, url, use_cache)
+            f = pool.submit(_scrape_url_ordered, session, url, use_cache)
             futures[f] = url
 
         for f in as_completed(futures):
-            active, expired, domain, err = f.result()
+            url = futures[f]
+            active_ordered, expired, domain, err = f.result()
+            active = set(active_ordered)
+            is_dump = (not err) and (len(active) > SOURCE_CAP)
             if err:
+                sources_failed += 1
                 _log(f"    x {domain} ({err})")
             else:
-                is_dump = len(active) > SOURCE_CAP
-                tag = f" ⚠ historical dump, needs confirmation" if is_dump else ""
+                sources_ok += 1
+                tag = " ⚠ historical dump, needs confirmation" if is_dump else ""
                 _log(f"    + {domain} ({len(active)} codes{tag})")
+                if is_dump:
+                    had_dump_source = True
+
+            report = {
+                "domain": domain,
+                "url": url,
+                "ok": err is None,
+                "active_count": len(active),
+                "expired_count": len(expired),
+                "is_dump": is_dump,
+                "error": err,
+            }
+            source_reports.append(report)
+            if on_source:
+                try:
+                    on_source(report, len(source_reports), len(cfg["sources"]))
+                except Exception:
+                    pass
+
             all_active |= active
             all_expired |= expired
-            for code in active:
+            for idx, code in enumerate(active_ordered):
                 source_counts[code] = source_counts.get(code, 0) + 1
+                if code not in first_seen_rank or idx < first_seen_rank[code]:
+                    first_seen_rank[code] = idx
             # Track codes from curated (non-dump) sources
             if not err and len(active) <= SOURCE_CAP:
                 curated_codes |= active
 
     all_active -= all_expired
 
-    # If we have curated sources, only keep codes confirmed by at least one curated source
-    # This filters out historical codes that only appear on dump sites
+    dump_filtered_count = 0
+    dump_only_capped = False
+
+    # Case 1: At least one curated source found codes — drop dump-only codes
     if curated_codes:
         dump_only = all_active - curated_codes
         if dump_only:
-            _log(f"    Filtered {len(dump_only)} codes only found on dump sites")
+            dump_filtered_count = len(dump_only)
+            _log(f"    Filtered {dump_filtered_count} codes only found on dump sites")
             all_active &= curated_codes
+    # Case 2: Curated sources returned 0 active codes and only dump source(s) responded —
+    # apply safety cap so an SEO dump page never floods output with 120+ unverified codes
+    elif all_active and had_dump_source:
+        multi_dump = {c for c in all_active if source_counts.get(c, 0) >= 2}
+        candidate_pool = multi_dump if multi_dump else all_active
+        ranked = sorted(
+            candidate_pool,
+            key=lambda c: (-source_counts.get(c, 0), first_seen_rank.get(c, 9999), c),
+        )
+        kept = set(ranked[:DUMP_ONLY_CAP])
+        suppressed = len(all_active) - len(kept)
+        if suppressed > 0:
+            dump_filtered_count = suppressed
+            dump_only_capped = True
+            _log(
+                f"    ⚠ Only dump sources responded — capped to top {len(kept)} codes "
+                f"({suppressed} unverified dump codes suppressed)"
+            )
+            all_active = kept
 
-    # Sort by confidence: codes found on more sources first
-    sorted_active = sorted(all_active, key=lambda c: (-source_counts.get(c, 0), c))
-    return sorted_active, sorted(all_expired), source_counts
+    # Sort by confidence: codes found on more sources first, then page order, then code
+    sorted_active = sorted(
+        all_active,
+        key=lambda c: (-source_counts.get(c, 0), first_seen_rank.get(c, 9999), c),
+    )
+    sorted_expired = sorted(all_expired)
+    return {
+        "game": key,
+        "name": cfg["name"],
+        "active": sorted_active,
+        "expired": sorted_expired,
+        "expired_count": len(sorted_expired),
+        "source_counts": {c: source_counts.get(c, 1) for c in sorted_active},
+        "sources_total": len(cfg["sources"]),
+        "sources_checked": len(source_reports),
+        "sources_ok": sources_ok,
+        "sources_failed": sources_failed,
+        "dump_filtered_count": dump_filtered_count,
+        "dump_only_capped": dump_only_capped,
+        "sources": source_reports,
+    }
+
+def scrape_game(key, session, use_cache=False):
+    res = scrape_game_detailed(key, session, use_cache=use_cache)
+    return res["active"], res["expired"], res["source_counts"]
 
 # ── SHiFT Redeem ─────────────────────────────────────────────────
 
@@ -920,6 +1047,212 @@ def redeem_codes(session, codes, platform):
     _save_history(history)
     return results
 
+# ── Session & streaming redeem helpers (GUI / programmatic) ──────
+
+def _cookie_path():
+    return CACHE_DIR / "session.json"
+
+def check_shift_session(session=None, verify_remote=True):
+    """Check whether saved SHiFT session cookies exist and (optionally) are still valid."""
+    cookie_path = _cookie_path()
+    settings = _load_settings()
+    if not cookie_path.exists():
+        return {
+            "signed_in": False,
+            "has_saved_cookies": False,
+            "status": "not_signed_in",
+            "message": "No saved SHiFT session",
+            "platform": settings.get("platform", "steam"),
+        }
+
+    s = session or _make_session()
+    try:
+        saved = json.loads(cookie_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or not saved:
+            return {
+                "signed_in": False,
+                "has_saved_cookies": False,
+                "status": "not_signed_in",
+                "message": "Saved session file is empty",
+                "platform": settings.get("platform", "steam"),
+            }
+        for name, value in saved.items():
+            s.cookies.set(name, value, domain="shift.gearboxsoftware.com")
+    except Exception:
+        return {
+            "signed_in": False,
+            "has_saved_cookies": False,
+            "status": "error",
+            "message": "Could not read saved session",
+            "platform": settings.get("platform", "steam"),
+        }
+
+    if not verify_remote:
+        return {
+            "signed_in": True,
+            "has_saved_cookies": True,
+            "status": "saved",
+            "message": "Saved session cookies found (unverified)",
+            "platform": settings.get("platform", "steam"),
+        }
+
+    try:
+        r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
+        if r.status_code == 200 and "sh_signed_in" in r.text:
+            return {
+                "signed_in": True,
+                "has_saved_cookies": True,
+                "status": "signed_in",
+                "message": "SHiFT session is active",
+                "platform": settings.get("platform", "steam"),
+            }
+        s.cookies.clear()
+        return {
+            "signed_in": False,
+            "has_saved_cookies": True,
+            "status": "expired",
+            "message": "Saved SHiFT session expired — please sign in again",
+            "platform": settings.get("platform", "steam"),
+        }
+    except Exception as e:
+        return {
+            "signed_in": False,
+            "has_saved_cookies": True,
+            "status": "error",
+            "message": f"Could not reach SHiFT ({type(e).__name__})",
+            "platform": settings.get("platform", "steam"),
+        }
+
+def import_shift_cookies(raw_text, session=None):
+    """Parse pasted cookies, verify against SHiFT, and persist if valid."""
+    s = session or _make_session()
+    s.cookies.clear()
+    count = _parse_cookie_input(raw_text or "", s)
+    if not count:
+        return {"ok": False, "message": "Could not parse cookies. Export JSON from Cookie Editor or paste a Cookie header string."}
+    try:
+        r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
+        if r.status_code == 200 and "sh_signed_in" in r.text:
+            _save_shift_cookies(s, _cookie_path())
+            settings = _load_settings()
+            settings["logged_in"] = True
+            _save_settings(settings)
+            return {"ok": True, "message": f"Connected SHiFT session ({count} cookies verified)."}
+        s.cookies.clear()
+        return {"ok": False, "message": "Cookies were parsed but SHiFT rejected the session (expired or not signed in)."}
+    except Exception as e:
+        return {"ok": False, "message": f"Verification request failed ({type(e).__name__})."}
+
+def try_browser_cookie_login(session=None):
+    """Attempt automatic browser cookie import (Chrome/Edge on macOS) and verify."""
+    s = session or _make_session()
+    s.cookies.clear()
+    cookies = _read_browser_cookies("shift.gearboxsoftware.com")
+    if not cookies:
+        return {"ok": False, "message": "No SHiFT cookies found in Chrome or Edge. Sign in on shift.gearboxsoftware.com or paste cookies manually."}
+    for name, value in cookies.items():
+        s.cookies.set(name, value, domain="shift.gearboxsoftware.com")
+    try:
+        r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
+        if r.status_code == 200 and "sh_signed_in" in r.text:
+            _save_shift_cookies(s, _cookie_path())
+            settings = _load_settings()
+            settings["logged_in"] = True
+            _save_settings(settings)
+            return {"ok": True, "message": "Imported and verified SHiFT session from browser."}
+        s.cookies.clear()
+        return {"ok": False, "message": "Browser cookies found, but SHiFT session is expired — sign in on the website first."}
+    except Exception as e:
+        return {"ok": False, "message": f"Verification failed ({type(e).__name__})."}
+
+def logout_shift_session(session=None):
+    """Clear local saved SHiFT session cookies."""
+    cp = _cookie_path()
+    if cp.exists():
+        cp.unlink()
+    if session is not None:
+        session.cookies.clear()
+    settings = _load_settings()
+    settings["logged_in"] = False
+    settings.pop("email", None)
+    _save_settings(settings)
+    return {"ok": True, "message": "Signed out and cleared local session cookies."}
+
+def redeem_codes_stream(session, codes, platforms, on_event=None, stop_event=None):
+    """Redeem codes across one or more platforms, emitting progress events via on_event."""
+    history = _load_history()
+    valid_platforms = [p for p in platforms if p in PLATFORMS] or ["steam"]
+    work_items = []
+    skipped = 0
+    for plat in valid_platforms:
+        for code in codes:
+            if _is_redeemed(history, code, plat):
+                skipped += 1
+            else:
+                work_items.append((code, plat))
+
+    summary = {
+        "redeemed": 0, "already_redeemed": 0, "expired": 0,
+        "invalid": 0, "error": 0, "skipped": skipped, "total": len(work_items),
+    }
+
+    def emit(evt):
+        if on_event:
+            try:
+                on_event(evt)
+            except Exception:
+                pass
+
+    emit({"type": "start", "total": len(work_items), "skipped": skipped, "platforms": valid_platforms})
+
+    if not work_items:
+        emit({"type": "done", "summary": summary, "message": "All selected codes are already in your redeemed history."})
+        return summary
+
+    rate_limit_hits = 0
+    for idx, (code, plat) in enumerate(work_items, 1):
+        if stop_event and stop_event.is_set():
+            emit({"type": "stopped", "summary": summary})
+            break
+
+        emit({"type": "checking", "index": idx, "total": len(work_items), "code": code, "platform": plat})
+        status = _redeem_code(session, code, plat)
+
+        if status in ("redeemed", "already_redeemed", "expired", "invalid"):
+            summary[status] += 1
+        else:
+            summary["error"] += 1
+
+        _record_redeem(history, code, status, plat, save=False)
+        emit({
+            "type": "result", "index": idx, "total": len(work_items),
+            "code": code, "platform": plat, "status": status, "summary": dict(summary),
+        })
+
+        if status == "error:auth_expired":
+            emit({"type": "error", "message": "SHiFT session expired mid-run. Please reconnect your session."})
+            break
+
+        if status == "error:rate_limited":
+            rate_limit_hits += 1
+            wait = min(30 * (2 ** (rate_limit_hits - 1)), 120)
+            for rem in range(wait, 0, -1):
+                if stop_event and stop_event.is_set():
+                    break
+                emit({"type": "cooldown", "seconds": rem, "reason": "rate_limited"})
+                time.sleep(1)
+        elif idx < len(work_items):
+            delay = int(round(2 + random.random() * 2))
+            for rem in range(delay, 0, -1):
+                if stop_event and stop_event.is_set():
+                    break
+                emit({"type": "cooldown", "seconds": rem, "reason": "pacing"})
+                time.sleep(1)
+
+    _save_history(history)
+    emit({"type": "done", "summary": summary})
+    return summary
+
 # ── Clipboard ────────────────────────────────────────────────────
 
 def _copy_to_clipboard(codes):
@@ -1162,12 +1495,19 @@ def main():
 
 examples:
   python3 shift_codes.py              Interactive menu
+  python3 shift_codes.py --gui        Launch local web GUI
   python3 shift_codes.py --auto       Skip menu, scrape all games
   python3 shift_codes.py bl4 bl3      Skip menu, specific games
   python3 shift_codes.py --redeem     Scrape + auto-redeem
   python3 shift_codes.py --json       JSON output (non-interactive)""")
     ap.add_argument("games", nargs="*", choices=[*GAMES.keys(), []], default=[],
                     help="Games to check (skips menu)")
+    ap.add_argument("--gui", action="store_true",
+                    help="Launch the local web GUI in your browser")
+    ap.add_argument("--port", type=int, default=0,
+                    help="Port for --gui server (default: 0 = automatic ephemeral port)")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="With --gui, start the server without opening a browser tab")
     ap.add_argument("--auto", action="store_true",
                     help="Skip menu, scrape all games immediately")
     ap.add_argument("--copy", action="store_true",
@@ -1201,6 +1541,24 @@ examples:
             print("  Redeemed history cleared.\n")
         else:
             print("  No history to clear.\n")
+
+    # ── Local web GUI mode ───────────────────────────────────────
+    if args.gui:
+        try:
+            import shift_gui
+        except ImportError:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import shift_gui
+        default_game = args.games[0] if args.games else "bl4"
+        shift_gui.run_gui(
+            port=args.port,
+            open_browser=not args.no_browser,
+            default_game=default_game,
+            use_cache=args.cache,
+        )
+        return
 
     # ── Non-interactive mode (any CLI flag or game arg) ──────────
     non_interactive = args.auto or args.games or args.json or args.redeem or args.copy

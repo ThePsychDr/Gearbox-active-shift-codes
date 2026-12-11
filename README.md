@@ -1,55 +1,86 @@
 # SHiFT Code Finder
 
-A lightweight Python script that scrapes 40+ sources to find every active SHiFT code across all Borderlands and Wonderlands games — and optionally auto-redeems them on your Gearbox account.
+A lightweight Python tool that scrapes **33 curated gaming sources across 6 Borderlands & Wonderlands games** to find active SHiFT codes, strips expired and historical dump codes, and lets you copy or optionally auto-redeem them on your Gearbox SHiFT account.
+
+Includes a **zero-dependency local web GUI** (`--gui` or double-click launcher) alongside the classic CLI and interactive menu.
 
 ## Supported Games
 
-| Flag | Game |
-|------|------|
-| `bl4` | Borderlands 4 |
-| `bl3` | Borderlands 3 |
-| `wonderlands` | Tiny Tina's Wonderlands |
-| `bl2` | Borderlands 2 |
-| `bltps` | Borderlands: The Pre-Sequel |
-| `bl1` | Borderlands GOTY Enhanced |
+| Flag | Game | Configured Sources |
+|------|------|--------------------|
+| `bl4` | Borderlands 4 | 16 |
+| `bl3` | Borderlands 3 | 8 |
+| `wonderlands` | Tiny Tina's Wonderlands | 4 |
+| `bl2` | Borderlands 2 | 2 |
+| `bltps` | Borderlands: The Pre-Sequel | 2 |
+| `bl1` | Borderlands GOTY Enhanced | 1 |
 
-## Quick Start
+## Quick Start (Recommended: Local Web GUI)
+
+No Gearbox login is required to scan, verify, and copy active codes.
+
+### Double-Click Launchers (Easiest — Handles `.venv` Automatically)
+
+- **Windows:** Double-click `Launch_SHiFT_Finder.bat`
+- **macOS:** Double-click `Launch_SHiFT_Finder.command` *(first run: right-click → Open if Gatekeeper prompts)*
+- **Linux:** Run `./Launch_SHiFT_Finder.command`
+
+Each launcher creates an isolated `.venv`, installs the 3 lightweight scraper packages (`requests`, `beautifulsoup4`, `lxml`), and opens the dark-mode desktop web app at `http://127.0.0.1:<port>` using only Python's standard library.
+
+### Manual Terminal Setup (Windows / macOS / Linux — Python 3.12+ / PEP 668 Safe)
+
+Modern Python 3.12+ environments (Homebrew macOS, Ubuntu/Debian, Fedora) block global `pip install` under PEP 668. Use a local virtual environment:
+
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install requests beautifulsoup4 lxml
+python3 shift_codes.py --gui
+```
+
+**Windows (PowerShell / Command Prompt):**
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\activate
+pip install requests beautifulsoup4 lxml
+python shift_codes.py --gui
+```
+
+Running headless or over SSH? Pass `--no-browser` (and optionally `--port 8765`) so the server prints the local URL without trying to open a browser window:
+
+```bash
+python3 shift_codes.py --gui --no-browser
+```
+
+## GUI Features
+
+- **Game Selector Tabs:** Switch cleanly between Borderlands 4, BL3, Wonderlands, BL2, Pre-Sequel, and BL1 GOTY.
+- **Live Scan Progress & Stats:** Real-time per-source progress with **Active Verified**, **Sources Checked**, and **Expired / Dump Stripped** counters plus source confidence badges (`Verified · 6/11 sources`).
+- **One-Click Actions:** Copy individual codes, **Copy All Active**, **Export JSON**, or jump straight to the official [SHiFT Rewards page](https://shift.gearboxsoftware.com/rewards) without signing into the app.
+- **Optional Auto-Redeem Drawer:** Collapsed and strictly opt-in by default — shows session status, multi-platform checkboxes (`Steam`, `Epic`, `Xbox`, `PlayStation`, `Switch`), live redemption log, and rate-limit cooldown countdown.
+
+## CLI & Interactive Usage
+
+All original CLI flags and interactive menu options remain 100% supported.
+
+### Interactive Terminal Menu
 
 ```bash
 python3 shift_codes.py
 ```
 
-Dependencies install automatically on first run. Requires Python 3.9+ (ships with macOS; [download for Windows](https://www.python.org/downloads/)).
+The menu lets you link your SHiFT account, scan all games or chosen games, auto-redeem, copy active codes to clipboard, inspect/reset redemption history, clear the page cache, or log out.
 
-## Usage
-
-### Interactive Mode
-
-Run without arguments to get a full interactive menu:
-
-```bash
-python3 shift_codes.py
-```
-
-The menu lets you:
-
-1. Link your SHiFT account and select a platform
-2. Find codes for all games
-3. Find codes for a specific game
-4. Find and auto-redeem codes
-5. Copy all active codes to clipboard
-6. View your redemption history
-7. Reset history
-8. Clear the page cache
-9. Log out
-
-It also shows your current account status, platform, and when you last ran a scan.
-
-### Non-Interactive / CLI Mode
+### Non-Interactive CLI Flags
 
 Any flag or game argument skips the menu and runs directly:
 
 ```bash
+# Launch the local web GUI
+python3 shift_codes.py --gui
+python3 shift_codes.py bl3 --gui          # Open GUI directly on BL3 tab
+
 # Scrape all games immediately (skip menu)
 python3 shift_codes.py --auto
 
@@ -62,9 +93,9 @@ python3 shift_codes.py --copy
 
 # Output as JSON (clean stdout, progress on stderr)
 python3 shift_codes.py --json
-python3 shift_codes.py --json > codes.json    # pipe-friendly
+python3 shift_codes.py --json > codes.json
 
-# Cache results for 10 minutes (avoids re-scraping on repeated runs)
+# Cache fetched pages for 10 minutes (avoids re-scraping on repeated runs)
 python3 shift_codes.py --cache
 
 # Auto-redeem codes on your SHiFT account
@@ -76,29 +107,25 @@ python3 shift_codes.py bl4 --redeem --platform playstation
 python3 shift_codes.py --reset-history
 ```
 
-Flags can be combined freely — `--json --copy --cache` all work together.
+Flags combine freely — for example, `python3 shift_codes.py bl4 --json --copy --cache`.
 
-## Auto-Redeem
+## Auto-Redeem (Optional)
 
-The `--redeem` flag (or menu option 4) logs into your SHiFT account and automatically redeems all found codes.
+The GUI Auto-Redeem drawer or CLI `--redeem` flag submits active codes directly to `shift.gearboxsoftware.com` using your session cookies and CSRF tokens.
 
-### Authentication
+### Authentication Order
 
-Login is attempted in this order:
-
-1. **Saved session** — reuses cookies from a previous login (`~/.cache/shift-codes/session.json`). Sessions are verified before use and re-authenticated if expired.
-2. **Environment variables** — set `SHIFT_EMAIL` and `SHIFT_PASSWORD`:
+1. **Saved session** — reuses verified cookies from `~/.cache/shift-codes/session.json` (`0600` owner-only permissions).
+2. **Environment variables** — set `SHIFT_EMAIL` and `SHIFT_PASSWORD` for headless CLI runs:
    ```bash
    export SHIFT_EMAIL="you@example.com"
    export SHIFT_PASSWORD="yourpassword"
    python3 shift_codes.py --redeem
    ```
-3. **Browser cookies** — automatically extracts session cookies from Chrome or Edge on macOS (decrypts the cookie database using the macOS Keychain).
-4. **Browser-based login** — opens the SHiFT website so you can log in, then captures the session cookies.
+3. **Browser cookies (macOS)** — optionally reads SHiFT cookies from Chrome or Edge if `cryptography` is installed.
+4. **Cookie import / browser login** — paste a Cookie Editor JSON export, Netscape format, or `Cookie` header string from `shift.gearboxsoftware.com`.
 
-### Platforms
-
-Use `--platform` to choose where codes are redeemed. Your choice is saved between sessions.
+### Supported Platforms
 
 | Flag | Platform |
 |------|----------|
@@ -108,93 +135,43 @@ Use `--platform` to choose where codes are redeemed. Your choice is saved betwee
 | `playstation` | PlayStation |
 | `nintendo` | Nintendo Switch |
 
-### How It Works
+## How Code Scraping & Filtering Work
 
-1. Logs in to `shift.gearboxsoftware.com` using session cookies + CSRF tokens.
-2. Submits each code to the entitlement API.
-3. Selects the correct platform form and confirms redemption.
-4. Reports status for each code: redeemed, already redeemed, expired, or invalid.
-5. Tracks redemption history per code, per platform, with timestamps.
-6. Handles rate limits automatically with exponential backoff (30s, 60s, 120s) and jittered delays between codes.
+1. **Concurrent scraping:** Fetches each game's configured sources in parallel (12-worker thread pool with retries and exponential backoff).
+2. **Pattern extraction:** Extracts valid 25-character SHiFT codes (`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`) in page order.
+3. **DOM & heading expiry stripping:** Inspects strikethrough tags (`<s>`, `<del>`, `<strike>`, `line-through`), expired CSS class tokens, data attributes, surrounding row text, and enclosing section headings (such as *"Expired SHiFT Codes"*).
+4. **Historical dump protection:** Sources returning more than 40 active codes are treated as historical dumps. When curated sources (`<= 40` codes) respond, dump-only codes are stripped. If *only* dump sources respond (e.g., when curated guides return 0), a safety cap keeps at most the top 15 highest-confidence / top-of-page codes instead of flooding output with 120+ unverified historical codes.
+5. **Confidence ranking:** Deduplicates across all sources and sorts multi-source confirmed codes first.
 
-## How Code Scraping Works
+### Configured Sources (33 Total)
 
-1. Scrapes 40+ sources per game concurrently (12-worker thread pool) across 4 tiers of reliability.
-2. Extracts 25-character SHiFT codes (`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`) using pattern matching.
-3. Filters out expired codes by inspecting:
-   - Surrounding text and parent elements for expiry keywords
-   - CSS strikethrough styling and class names
-   - Data attributes
-4. Detects and filters "dump sites" (sources returning 40+ codes that include historical/expired codes).
-5. Deduplicates across all sources and sorts by confidence — codes found on more sources rank higher.
-
-### Source Tiers
-
-- **Tier 1 — Aggregators:** Orcicorn SHiFT Archive, ShiftCodesTK, xSmashx88x GitHub Tracker. Automated, structured data — most reliable.
-- **Tier 2 — Community Trackers:** MentalMars, Blueberries.gg, TheBasedOtaku, Mobalytics, LockerCodes.io, Kyber's Corner. Manually curated, updated daily.
-- **Tier 3 — Major Outlets:** GamesRadar, PCGamer, PCGamesN, Dexerto, Eurogamer, GameSpot, Game Rant, NME. Editorial coverage with code tracking.
-- **Tier 4 — Supplementary:** ProGameGuides, Game8, Hold To Reset, TheGamePost, GamingDeputy, TechShout, Esports.net. Extra coverage to catch anything the others miss.
-
-BL4 alone pulls from 22 sources. Codes found on any source but marked expired on any other are automatically filtered out.
+- **Tier 1 — Official (1):** `borderlands.2k.com` (BL3)
+- **Tier 2 — Community Trackers (11):** MentalMars (all 6 games), Blueberries.gg, TheBasedOtaku, Mobalytics, LockerCodes.io, Kyber's Corner (BL4)
+- **Tier 3 — Major Gaming Outlets (13):** GamesRadar (BL4, BL3, Wonderlands), PCGamer (BL4, BL3, Wonderlands), PCGamesN (BL4, BL3), Dexerto (BL4, BL3), Game Rant (BL4), NME (BL4), Destructoid (BL3)
+- **Tier 4 — Supplementary Guides (8):** ProGameGuides (BL4, BL3, Wonderlands, BL2, Pre-Sequel), Game8 (BL4), TheGamePost (BL4), GamingDeputy (BL4)
 
 ## Redeeming Codes Manually
 
-- **Website:** Go to [shift.gearboxsoftware.com/rewards](https://shift.gearboxsoftware.com/rewards), log in, paste a code, and click Check.
-- **In-game:** Open the SHiFT menu from the main menu or pause screen, go to the Rewards tab, and enter the code.
-
-Your SHiFT account must be linked to the platform you play on. Codes are universal across all platforms.
-
-## Example Output
-
-```
-=======================================================
-  SHiFT Code Finder — March 10, 2026
-=======================================================
-
-  Borderlands 4...
-    + mentalmars.com
-    + www.blueberries.gg
-    + www.gamesradar.com
-    ...
-
-  14 active codes:
-     39FJB-CT5S3-5FTTW-BBB3J-F3HKZ
-     3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36
-     3SRB3-95CC3-K6TB5-BTJTB-66ZHW
-     ...
-  (47 expired codes filtered out)
-
-  Borderlands 3...
-  22 active codes:
-     ...
-
-=======================================================
-  TOTAL: 36 active codes across 6 games
-  Redeem at: https://shift.gearboxsoftware.com/rewards
-=======================================================
-```
+- **Website:** Go to [shift.gearboxsoftware.com/rewards](https://shift.gearboxsoftware.com/rewards), log in, paste a code, and click **Check**.
+- **In-game:** Open the **SHiFT** menu from the main menu or pause screen, switch to **Rewards**, and enter the code.
 
 ## Data Storage
 
-All data is stored in `~/.cache/shift-codes/`:
+Local data is stored only on your machine under `~/.cache/shift-codes/`:
 
 | File | Purpose |
 |------|---------|
-| `session.json` | Saved SHiFT login cookies (auto-reused on next run) |
-| `settings.json` | Platform preference, account status, last-checked date |
-| `redeemed_history.json` | Per-code, per-platform redemption history with timestamps |
-| `cache/` | Temporary page cache (10-minute TTL) |
+| `session.json` | Optional saved SHiFT login cookies (`0600` permissions) |
+| `settings.json` | Saved platform preference and last-checked timestamp |
+| `redeemed_history.json` | Per-code, per-platform redemption log with timestamps |
+| `<md5 hash>` | Temporary cached HTML pages when `--cache` is used (10-minute TTL) |
 
 ## Requirements
 
 - Python 3.9+
 - Internet connection
-
-Dependencies (`requests`, `beautifulsoup4`, `lxml`) install automatically on first run. Optional: `pyperclip` for clipboard support, `cryptography` for browser cookie extraction on macOS. No virtual environment, Selenium, or browser needed.
-
-## Platform Support
-
-Runs on macOS, Windows, and Linux. No platform-specific setup required — just `python3 shift_codes.py`.
+- Packages: `requests`, `beautifulsoup4`, `lxml` (auto-installed by the double-click launchers; optional `pyperclip` for CLI clipboard and `cryptography` for macOS browser cookie import).
+- The `--gui` web app uses **zero extra dependencies** beyond the Python standard library.
 
 ## License
 
