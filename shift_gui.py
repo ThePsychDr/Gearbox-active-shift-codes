@@ -78,6 +78,10 @@ class GuiState:
         }
         with self.lock:
             self.scan_jobs[job_id] = job
+            if len(self.scan_jobs) > 30:
+                finished = [jid for jid, j in self.scan_jobs.items() if j["status"] != "running"]
+                for old_id in finished[:-20]:
+                    self.scan_jobs.pop(old_id, None)
 
         def _worker():
             scrape_session = sc._make_session()
@@ -153,6 +157,10 @@ class GuiState:
         }
         with self.lock:
             self.redeem_jobs[job_id] = job
+            if len(self.redeem_jobs) > 30:
+                finished = [jid for jid, j in self.redeem_jobs.items() if j["status"] != "running"]
+                for old_id in finished[:-20]:
+                    self.redeem_jobs.pop(old_id, None)
 
         def _on_event(evt):
             with self.lock:
@@ -1507,7 +1515,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function pollScan(jobId) {
       while (true) {
         const resp = await fetch(`/api/scan/status?job_id=${encodeURIComponent(jobId)}`);
-        const job = await resp.json();
+        const job = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(job.error || `Server returned ${resp.status}`);
+        }
         const total = Math.max(job.total || 1, 1);
         const pct = Math.min(100, Math.round((job.checked / total) * 100));
 
@@ -1515,7 +1526,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         $("progress-pct").textContent = `${pct}%`;
         $("progress-text").textContent = job.status === "running"
           ? `Checking ${job.current_game} (${job.checked}/${job.total} sources)...`
-          : `Scan complete — checked ${job.checked}/${job.total} sources.`;
+          : (job.status === "error"
+            ? `Scan error: ${job.error || "Unknown error"}`
+            : `Scan complete — checked ${job.checked}/${job.total} sources.`);
 
         if (job.sources && job.sources.length) {
           $("progress-chips").innerHTML = job.sources.slice(-14).map((s) => {
@@ -1641,6 +1654,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         state.redeemJobId = data.job_id;
         await pollRedeem(data.job_id);
+      } catch (err) {
+        renderRedeemLog([{ type: "error", message: err.message || "Lost connection to local server.", ts: "" }]);
       } finally {
         state.redeeming = false;
         $("btn-stop-redeem").hidden = true;
@@ -1658,7 +1673,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function pollRedeem(jobId) {
       while (true) {
         const resp = await fetch(`/api/redeem/status?job_id=${encodeURIComponent(jobId)}`);
-        const job = await resp.json();
+        const job = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(job.error || `Server returned ${resp.status}`);
+        }
         renderRedeemLog(job.events || []);
 
         if (job.cooldown && job.cooldown.seconds > 0) {
@@ -1778,9 +1796,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: apiHeaders(),
           body: JSON.stringify({ cookies: raw }),
         });
-        const data = await resp.json();
-        $("cookie-input").value = "";
-        updateSessionUI({ signed_in: data.ok, status: data.ok ? "signed_in" : "not_signed_in", message: data.message });
+        const data = await resp.json().catch(() => ({}));
+        if (data.ok) $("cookie-input").value = "";
+        updateSessionUI({ signed_in: Boolean(data.ok), status: data.ok ? "signed_in" : "not_signed_in", message: data.message || data.error || "Could not verify cookies." });
+      } catch (_) {
+        $("session-msg").textContent = "Could not reach local SHiFT Finder server.";
       } finally {
         $("btn-import-cookies").disabled = false;
       }
@@ -1795,20 +1815,26 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: apiHeaders(),
           body: JSON.stringify({}),
         });
-        const data = await resp.json();
-        updateSessionUI({ signed_in: data.ok, status: data.ok ? "signed_in" : "not_signed_in", message: data.message });
+        const data = await resp.json().catch(() => ({}));
+        updateSessionUI({ signed_in: Boolean(data.ok), status: data.ok ? "signed_in" : "not_signed_in", message: data.message || data.error || "Could not read browser cookies." });
+      } catch (_) {
+        $("session-msg").textContent = "Could not reach local SHiFT Finder server.";
       } finally {
         $("btn-browser-cookies").disabled = false;
       }
     });
 
     $("btn-logout").addEventListener("click", async () => {
-      await fetch("/api/session/logout", {
-        method: "POST",
-        headers: apiHeaders(),
-        body: JSON.stringify({}),
-      });
-      updateSessionUI({ signed_in: false, status: "not_signed_in", message: "Signed out and cleared local session cookies." });
+      try {
+        await fetch("/api/session/logout", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({}),
+        });
+        updateSessionUI({ signed_in: false, status: "not_signed_in", message: "Signed out and cleared local session cookies." });
+      } catch (_) {
+        $("session-msg").textContent = "Could not reach local SHiFT Finder server.";
+      }
     });
 
     $("btn-start-redeem").addEventListener("click", startRedeem);
@@ -1863,6 +1889,8 @@ def make_handler(gui_state, default_game="bl4"):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1873,21 +1901,32 @@ def make_handler(gui_state, default_game="bl4"):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
         def _read_json_body(self):
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length > 2_000_000:
-                raise ValueError("Request body too large")
+            if length < 0 or length > 2_000_000:
+                raise ValueError("Invalid request body length")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8") or "{}")
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON object required")
+            return parsed
 
         def _verify_post_guard(self):
             host = (self.headers.get("Host") or "").split(":")[0].lower()
             if host not in ("127.0.0.1", "localhost"):
                 self._send_json({"error": "Invalid Host header"}, HTTPStatus.FORBIDDEN)
                 return False
+            origin = self.headers.get("Origin")
+            if origin:
+                orig_host = (urlparse(origin).hostname or "").lower()
+                if orig_host not in ("127.0.0.1", "localhost"):
+                    self._send_json({"error": "Invalid Origin header"}, HTTPStatus.FORBIDDEN)
+                    return False
             tok = self.headers.get("X-Shift-Token", "")
             if not secrets.compare_digest(tok, gui_state.csrf_token):
                 self._send_json({"error": "Invalid or missing CSRF token"}, HTTPStatus.FORBIDDEN)

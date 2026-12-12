@@ -280,7 +280,9 @@ def _fetch_with_retry(session, url, retries=MAX_RETRIES):
                 delay *= 2
                 continue
             break
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise requests.exceptions.RequestException(f"Failed to fetch {url}")
 
 # ── Cache helpers ────────────────────────────────────────────────
 
@@ -298,9 +300,14 @@ def _get_cached(url):
     return None
 
 def _set_cache(url, text):
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path = CACHE_DIR / _cache_key(url)
-    path.write_text(text, encoding="utf-8")
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = CACHE_DIR / _cache_key(url)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 # ── Redeemed history ─────────────────────────────────────────────
 
@@ -310,15 +317,19 @@ def _load_history():
     """Load redeemed code history. Returns {code: {status, date, platform}}."""
     if HISTORY_PATH.exists():
         try:
-            return json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+            data = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except (json.JSONDecodeError, OSError):
             pass
     return {}
 
 def _save_history(history):
-    """Persist redeemed code history to disk."""
+    """Persist redeemed code history to disk atomically."""
     HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    HISTORY_PATH.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    tmp = HISTORY_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    os.replace(tmp, HISTORY_PATH)
 
 def _record_redeem(history, code, status, platform, save=True):
     """Record a redemption attempt in history, tracked per-platform.
@@ -342,6 +353,8 @@ def _is_redeemed(history, code, platform):
 
 def _extract_codes_from_html(html):
     """Parse HTML and return (active_ordered_list, expired_set)."""
+    if not html:
+        return [], set()
     soup = BeautifulSoup(html, "lxml")
     for junk in soup(["script", "style", "nav", "footer", "header"]):
         junk.decompose()
@@ -814,13 +827,25 @@ def _shift_login_credentials(session, cookie_path):
 
 
 def _save_shift_cookies(session, cookie_path):
-    """Save SHiFT session cookies to disk for reuse (with restricted permissions)."""
+    """Save SHiFT session cookies to disk for reuse (with restricted 0o600 permissions)."""
     try:
         cookie_path.parent.mkdir(parents=True, exist_ok=True)
         cookies = {c.name: c.value for c in session.cookies if "shift" in (c.domain or "")}
-        cookie_path.write_text(json.dumps(cookies))
-        # Restrict permissions: owner read/write only (0o600)
-        cookie_path.chmod(0o600)
+        payload = json.dumps(cookies)
+        fd = os.open(str(cookie_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            cookie_path.chmod(0o600)
+        except OSError:
+            pass
     except Exception:
         pass
 

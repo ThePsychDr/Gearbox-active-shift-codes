@@ -182,6 +182,44 @@ class TestGuiHttpServer(unittest.TestCase):
         self.assertEqual(code, 403)
         self.assertIn("CSRF", body["error"])
 
+    def test_post_rejects_non_object_json_and_foreign_origin(self):
+        # Non-object JSON body must return 400 cleanly (never 500 AttributeError)
+        code, body = self._post("/api/scan", ["not", "an", "object"], token=self.state.csrf_token)
+        self.assertEqual(code, 400)
+        self.assertIn("Invalid JSON", body["error"])
+
+        # Foreign Origin header must be rejected with 403 even with a valid CSRF token
+        data = json.dumps({"game": "bl4"}).encode("utf-8")
+        req = Request(
+            f"{self.base}/api/scan",
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "X-Shift-Token": self.state.csrf_token,
+                "Origin": "https://evil.example",
+            },
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_security_headers_and_empty_html_extraction(self):
+        with urlopen(f"{self.base}/", timeout=5) as r:
+            self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
+            self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(sc._extract_codes_from_html(""), ([], set()))
+        self.assertEqual(sc._extract_codes_from_html(None), ([], set()))
+
+    def test_load_history_handles_corrupt_non_dict_json(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "redeemed_history.json"
+            p.write_text('["not", "a", "dict"]', encoding="utf-8")
+            with mock.patch.object(sc, "HISTORY_PATH", p):
+                self.assertEqual(sc._load_history(), {})
+
     def test_scan_endpoint_streams_and_completes(self):
         sample = ["3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36", "39FJB-CT5S3-5FTTW-BBB3J-F3HKZ"]
 
