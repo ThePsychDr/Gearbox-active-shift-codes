@@ -1580,10 +1580,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       $("btn-start-redeem").disabled = state.redeeming || !state.signedIn || !hasCodes;
     }
 
-    async function checkSession(verifyRemote = true) {
-      $("session-msg").textContent = verifyRemote ? "Checking SHiFT session..." : "Checking local session...";
+    async function checkSession(verifyRemote = true, autoImport = false) {
+      $("session-msg").textContent = autoImport
+        ? "Checking SHiFT session (including browser cookies)..."
+        : (verifyRemote ? "Checking SHiFT session..." : "Checking local session...");
       try {
-        const resp = await fetch(`/api/session?verify=${verifyRemote ? "1" : "0"}`);
+        const resp = await fetch(`/api/session?verify=${verifyRemote ? "1" : "0"}&auto_import=${autoImport ? "1" : "0"}`);
         const data = await resp.json();
         updateSessionUI(data);
       } catch (err) {
@@ -1780,7 +1782,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     $("btn-export-json").addEventListener("click", exportJson);
 
-    $("btn-check-session").addEventListener("click", () => checkSession(true));
+    $("btn-check-session").addEventListener("click", () => checkSession(true, true));
     $("btn-toggle-paste").addEventListener("click", () => {
       $("cookie-import").hidden = !$("cookie-import").hidden;
     });
@@ -1973,7 +1975,12 @@ def make_handler(gui_state, default_game="bl4"):
 
             if path == "/api/session":
                 verify = (qs.get("verify") or ["1"])[0] != "0"
-                info = sc.check_shift_session(gui_state.shift_session, verify_remote=verify)
+                auto_import = (qs.get("auto_import") or ["0"])[0] == "1"
+                info = sc.check_shift_session(
+                    gui_state.shift_session,
+                    verify_remote=verify,
+                    auto_import_browser=auto_import,
+                )
                 self._send_json(info)
                 return
 

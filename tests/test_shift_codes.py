@@ -290,6 +290,58 @@ class TestGuiHttpServer(unittest.TestCase):
         for flag in ("--gui", "--auto", "--copy", "--json", "--cache", "--redeem", "--platform", "--reset-history"):
             self.assertIn(flag, proc.stdout)
 
+    def test_decrypt_chromium_v10_mac_openssl_fallback(self):
+        import hashlib, shutil
+        openssl_bin = shutil.which("openssl") or "/usr/bin/openssl"
+        dk = hashlib.pbkdf2_hmac("sha1", b"test-keychain-pass", b"saltysalt", 1003, dklen=16)
+        # Chromium 130+ format: 32-byte domain hash + cookie value, PKCS7-padded
+        plain = (b"\xab" * 32) + b"shift_sess_abc123"
+        pad = 16 - (len(plain) % 16)
+        padded = plain + bytes([pad] * pad)
+        enc = subprocess.run(
+            [openssl_bin, "enc", "-e", "-aes-128-cbc", "-K", dk.hex(), "-iv", ("20" * 16), "-nopad"],
+            input=padded,
+            capture_output=True,
+            check=True,
+        ).stdout
+        self.assertEqual(sc._decrypt_chromium_v10_mac(b"v10" + enc, dk), "shift_sess_abc123")
+
+    def test_check_session_auto_imports_browser_cookies_when_requested(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            missing_cookie = Path(td) / "session.json"
+            with (
+                mock.patch.object(sc, "_cookie_path", return_value=missing_cookie),
+                mock.patch.object(sc, "_load_settings", return_value={"platform": "steam"}),
+                mock.patch.object(sc.sys, "platform", "darwin"),
+                mock.patch.object(
+                    sc,
+                    "try_browser_cookie_login",
+                    return_value={"ok": True, "message": "Imported and verified SHiFT session from browser."},
+                ) as mock_imp,
+            ):
+                # Silent startup check (auto_import_browser=False) does not touch browser cookies
+                res_silent = sc.check_shift_session(verify_remote=True, auto_import_browser=False)
+                self.assertFalse(res_silent["signed_in"])
+                mock_imp.assert_not_called()
+
+                # Explicit Check Session click (auto_import_browser=True) auto-imports from browser
+                res_click = sc.check_shift_session(verify_remote=True, auto_import_browser=True)
+                self.assertTrue(res_click["signed_in"])
+                self.assertEqual(res_click["status"], "signed_in")
+                mock_imp.assert_called_once()
+
+    def test_is_shift_response_signed_in_markers(self):
+        class FakeResp:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+
+        self.assertTrue(sc._is_shift_response_signed_in(FakeResp(200, '<div class="sh_signed_in"></div>')))
+        self.assertTrue(sc._is_shift_response_signed_in(FakeResp(200, '<a href="/logout">Sign Out</a>')))
+        self.assertFalse(sc._is_shift_response_signed_in(FakeResp(302, "sh_signed_in")))
+        self.assertFalse(sc._is_shift_response_signed_in(FakeResp(200, '<form action="/sessions"></form>')))
+
     def test_scrape_game_cuts_off_slow_straggler_source(self):
         fake_games = {
             "bl4": {
@@ -321,6 +373,20 @@ class TestGuiHttpServer(unittest.TestCase):
         self.assertEqual(res["sources_ok"], 2)
         self.assertEqual(res["sources_failed"], 1)
         self.assertIn("3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36", res["active"])
+
+    def test_tcc_permission_error_points_to_official_shift_signin(self):
+        def fake_read(domain, status_out=None):
+            if isinstance(status_out, dict):
+                status_out["reason"] = "permission_denied"
+                status_out["browsers"] = ["Google Chrome"]
+            return None
+
+        with mock.patch.object(sc, "_read_browser_cookies", side_effect=fake_read):
+            res = sc.try_browser_cookie_login()
+            self.assertFalse(res["ok"])
+            self.assertIn("macOS blocked reading Google Chrome cookies", res["message"])
+            self.assertIn("Full Disk Access", res["message"])
+            self.assertIn("Sign in on SHiFT.com", res["message"])
 
 if __name__ == "__main__":
     unittest.main()

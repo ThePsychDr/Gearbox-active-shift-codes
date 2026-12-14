@@ -73,8 +73,10 @@ CODE_RE = re.compile(
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-    )
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 CACHE_DIR = Path.home() / ".cache" / "shift-codes"
@@ -620,92 +622,190 @@ def _shift_login(session):
     return _shift_login_browser(session, cookie_path)
 
 
-def _read_browser_cookies(domain):
-    """Try to read cookies for a domain from Edge/Chrome on macOS."""
-    import sqlite3, tempfile, shutil
-    # Browser cookie DB paths on macOS
-    browsers = [
-        ("Microsoft Edge", Path.home() / "Library/Application Support/Microsoft Edge/Default/Cookies"),
-        ("Google Chrome", Path.home() / "Library/Application Support/Google/Chrome/Default/Cookies"),
-    ]
-    for name, db_path in browsers:
-        if not db_path.exists():
-            continue
+def _decrypt_chromium_v10_mac(encrypted_value, dk):
+    """Decrypt Chromium 'v10' AES-128-CBC cookie on macOS (cryptography or built-in openssl)."""
+    if not encrypted_value or encrypted_value[:3] != b"v10":
+        return None
+    ciphertext = encrypted_value[3:]
+    if not ciphertext or (len(ciphertext) % 16) != 0:
+        return None
+
+    decrypted = None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.backends import default_backend
+        iv = b" " * 16
+        cipher = Cipher(algorithms.AES(dk), modes.CBC(iv), backend=default_backend())
+        decryptor = cipher.decryptor()
+        decrypted = decryptor.update(ciphertext) + decryptor.finalize()
+    except ImportError:
+        # Zero-dependency fallback using macOS / Homebrew openssl CLI
+        import shutil as _shutil
+        openssl_bin = _shutil.which("openssl") or "/usr/bin/openssl"
+        res = subprocess.run(
+            [
+                openssl_bin, "enc", "-d", "-aes-128-cbc",
+                "-K", dk.hex(),
+                "-iv", ("20" * 16),
+                "-nopad",
+            ],
+            input=ciphertext,
+            capture_output=True,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        decrypted = res.stdout
+    except Exception:
+        return None
+
+    if not decrypted:
+        return None
+    pad_len = decrypted[-1]
+    if isinstance(pad_len, int) and 1 <= pad_len <= 16:
+        if all(b == pad_len for b in decrypted[-pad_len:]):
+            decrypted = decrypted[:-pad_len]
+    # Chromium 130+ prepends a 32-byte SHA-256 domain hash before the cookie value
+    if len(decrypted) > 32:
+        trimmed = decrypted[32:]
         try:
-            # Copy the DB since the browser locks it
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
-            tmp.close()
-            shutil.copy2(str(db_path), tmp.name)
-            conn = sqlite3.connect(tmp.name)
-            # Get the encryption key from macOS Keychain
-            label = "Microsoft Edge" if "Edge" in name else "Chrome"
-            key_cmd = ["security", "find-generic-password", "-s", f"{label} Safe Storage", "-w"]
-            result = subprocess.run(key_cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                conn.close()
-                os.unlink(tmp.name)
-                continue
-            key_password = result.stdout.strip()
-            # Derive the key using PBKDF2
-            import hashlib as _hlib
-            dk = _hlib.pbkdf2_hmac("sha1", key_password.encode(), b"saltysalt", 1003, dklen=16)
-            # Query cookies for the domain
-            cursor = conn.execute(
-                "SELECT name, encrypted_value FROM cookies WHERE host_key LIKE ?",
-                (f"%{domain}%",)
-            )
-            cookies = {}
+            value = trimmed.decode("utf-8")
+            value.encode("latin-1")
+            if value and all(ord(ch) >= 0x20 for ch in value):
+                return value
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            pass
+    try:
+        value = decrypted.decode("utf-8")
+        value.encode("latin-1")
+        if value and all(ord(ch) >= 0x20 for ch in value):
+            return value
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return None
+    return None
+
+
+def _read_browser_cookies(domain, status_out=None):
+    """Try to read cookies for a domain from Chromium browsers or Firefox on macOS."""
+    import sqlite3, tempfile, shutil, hashlib as _hlib
+
+    # 1. Chromium-based browsers across Default + Profile * directories
+    chromium_browsers = [
+        ("Google Chrome", "Chrome", Path.home() / "Library/Application Support/Google/Chrome"),
+        ("Microsoft Edge", "Microsoft Edge", Path.home() / "Library/Application Support/Microsoft Edge"),
+        ("Brave", "Brave", Path.home() / "Library/Application Support/BraveSoftware/Brave-Browser"),
+        ("Arc", "Arc", Path.home() / "Library/Application Support/Arc/User Data"),
+        ("Vivaldi", "Vivaldi", Path.home() / "Library/Application Support/Vivaldi"),
+    ]
+    key_cache = {}
+    permission_blocked = []
+    keychain_denied = []
+    for name, keychain_label, root in chromium_browsers:
+        if not root.exists():
+            continue
+        profile_dbs = []
+        default_db = root / "Default" / "Cookies"
+        if default_db.exists():
+            profile_dbs.append(default_db)
+        for p in sorted(root.glob("Profile */Cookies")):
+            if p.exists():
+                profile_dbs.append(p)
+        if not profile_dbs:
+            continue
+
+        # Only query macOS Keychain if at least one profile actually has SHiFT cookies
+        matching_dbs = []
+        for db_path in profile_dbs:
+            tmp = None
             try:
-                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-                from cryptography.hazmat.backends import default_backend
-            except ImportError:
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+                tmp.close()
+                shutil.copy2(str(db_path), tmp.name)
+                conn = sqlite3.connect(tmp.name)
+                rows = conn.execute(
+                    "SELECT name, value, encrypted_value FROM cookies WHERE host_key LIKE ?",
+                    (f"%{domain}%",),
+                ).fetchall()
                 conn.close()
-                os.unlink(tmp.name)
-                return None
-            for cname, encrypted_value in cursor.fetchall():
-                if not encrypted_value:
-                    continue
-                # Chromium v10 encryption: 'v10' prefix + AES-128-CBC
-                if encrypted_value[:3] == b"v10":
-                    try:
-                        iv = b" " * 16
-                        cipher = Cipher(algorithms.AES(dk), modes.CBC(iv), backend=default_backend())
-                        decryptor = cipher.decryptor()
-                        decrypted = decryptor.update(encrypted_value[3:]) + decryptor.finalize()
-                        # Remove PKCS7 padding
-                        pad_len = decrypted[-1]
-                        if isinstance(pad_len, int) and 1 <= pad_len <= 16:
-                            decrypted = decrypted[:-pad_len]
-                        # Edge/Chrome prepend a 32-byte HMAC to the value —
-                        # strip it to get the actual cookie content
-                        if len(decrypted) > 32:
-                            trimmed = decrypted[32:]
-                            try:
-                                value = trimmed.decode("utf-8")
-                                value.encode("latin-1")
-                                cookies[cname] = value
-                                continue
-                            except (UnicodeDecodeError, UnicodeEncodeError):
-                                pass
-                        # Fallback: try the full decrypted bytes (older format)
-                        value = decrypted.decode("utf-8")
-                        value.encode("latin-1")  # verify it's sendable
-                        cookies[cname] = value
-                    except (UnicodeDecodeError, UnicodeEncodeError):
-                        continue  # skip cookies with bad decryption
-                    except Exception:
-                        continue
-            conn.close()
-            os.unlink(tmp.name)
-            if cookies:
-                _log(f"  Read cookies from {name}.")
-                return cookies
-        except Exception:
-            try:
-                os.unlink(tmp.name)
+                if rows:
+                    matching_dbs.append((db_path.parent.name, rows))
+            except PermissionError:
+                permission_blocked.append(name)
             except Exception:
                 pass
+            finally:
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp.name)
+                    except Exception:
+                        pass
+        if not matching_dbs:
             continue
+
+        if keychain_label not in key_cache:
+            key_cmd = ["security", "find-generic-password", "-s", f"{keychain_label} Safe Storage", "-w"]
+            try:
+                result = subprocess.run(key_cmd, capture_output=True, text=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                result = None
+            if result is not None and result.returncode == 0 and result.stdout.strip():
+                key_cache[keychain_label] = _hlib.pbkdf2_hmac(
+                    "sha1", result.stdout.strip().encode(), b"saltysalt", 1003, dklen=16
+                )
+            else:
+                key_cache[keychain_label] = None
+                keychain_denied.append(name)
+        dk = key_cache[keychain_label]
+
+        for prof_name, rows in matching_dbs:
+            cookies = {}
+            for cname, plain_val, encrypted_value in rows:
+                if plain_val:
+                    cookies[cname] = str(plain_val)
+                    continue
+                if encrypted_value and dk is not None:
+                    dec = _decrypt_chromium_v10_mac(encrypted_value, dk)
+                    if dec is not None:
+                        cookies[cname] = dec
+            if cookies:
+                _log(f"  Read {len(cookies)} cookies from {name} ({prof_name}).")
+                return cookies
+
+    # 2. Firefox fallback (unencrypted cookies.sqlite)
+    ff_root = Path.home() / "Library/Application Support/Firefox/Profiles"
+    if ff_root.exists():
+        for db_path in sorted(ff_root.glob("*/cookies.sqlite")):
+            tmp = None
+            try:
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sqlite")
+                tmp.close()
+                shutil.copy2(str(db_path), tmp.name)
+                conn = sqlite3.connect(tmp.name)
+                rows = conn.execute(
+                    "SELECT name, value FROM moz_cookies WHERE host LIKE ?",
+                    (f"%{domain}%",),
+                ).fetchall()
+                conn.close()
+                cookies = {str(n): str(v) for n, v in rows if n and v}
+                if cookies:
+                    _log(f"  Read {len(cookies)} cookies from Firefox.")
+                    return cookies
+            except PermissionError:
+                permission_blocked.append("Firefox")
+            except Exception:
+                pass
+            finally:
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp.name)
+                    except Exception:
+                        pass
+    if isinstance(status_out, dict):
+        if permission_blocked:
+            status_out["reason"] = "permission_denied"
+            status_out["browsers"] = sorted(set(permission_blocked))
+        elif keychain_denied:
+            status_out["reason"] = "keychain_denied"
+            status_out["browsers"] = sorted(set(keychain_denied))
     return None
 
 
@@ -1140,40 +1240,77 @@ def redeem_codes(session, codes, platform):
 def _cookie_path():
     return CACHE_DIR / "session.json"
 
-def check_shift_session(session=None, verify_remote=True):
-    """Check whether saved SHiFT session cookies exist and (optionally) are still valid."""
+def _is_shift_response_signed_in(resp):
+    """Return True if a GET /account response indicates an authenticated SHiFT session."""
+    if getattr(resp, "status_code", None) != 200:
+        return False
+    text = getattr(resp, "text", "") or ""
+    return (
+        "sh_signed_in" in text
+        or 'href="/logout"' in text
+        or 'action="/logout"' in text
+        or 'id="sh_account_details"' in text
+    )
+
+
+def check_shift_session(session=None, verify_remote=True, auto_import_browser=False):
+    """Check whether saved SHiFT session cookies exist and (optionally) are still valid.
+
+    When auto_import_browser=True (e.g. user clicked 'Check Session' on macOS) and no
+    active saved session is found, automatically tries importing & verifying active
+    browser cookies so signing in via the browser works in one click.
+    """
     cookie_path = _cookie_path()
     settings = _load_settings()
+    s = session or _make_session()
+
+    def _try_browser_fallback(default_resp):
+        if auto_import_browser and sys.platform == "darwin":
+            imported = try_browser_cookie_login(session=s)
+            if imported.get("ok"):
+                return {
+                    "signed_in": True,
+                    "has_saved_cookies": True,
+                    "status": "signed_in",
+                    "message": imported.get("message") or "Imported and verified SHiFT session from browser.",
+                    "platform": settings.get("platform", "steam"),
+                }
+            # Surface actionable browser message if cookies existed but failed verification
+            bmsg = imported.get("message") or ""
+            if "expired" in bmsg.lower() or "keychain" in bmsg.lower():
+                default_resp = dict(default_resp)
+                default_resp["message"] = bmsg
+        return default_resp
+
     if not cookie_path.exists():
-        return {
+        return _try_browser_fallback({
             "signed_in": False,
             "has_saved_cookies": False,
             "status": "not_signed_in",
-            "message": "No saved SHiFT session",
+            "message": "No saved SHiFT session — sign in on SHiFT, then click Check Session or Paste Cookies",
             "platform": settings.get("platform", "steam"),
-        }
+        })
 
-    s = session or _make_session()
     try:
         saved = json.loads(cookie_path.read_text(encoding="utf-8"))
         if not isinstance(saved, dict) or not saved:
-            return {
+            return _try_browser_fallback({
                 "signed_in": False,
                 "has_saved_cookies": False,
                 "status": "not_signed_in",
                 "message": "Saved session file is empty",
                 "platform": settings.get("platform", "steam"),
-            }
+            })
         for name, value in saved.items():
             s.cookies.set(name, value, domain="shift.gearboxsoftware.com")
     except Exception:
-        return {
+        return _try_browser_fallback({
             "signed_in": False,
             "has_saved_cookies": False,
             "status": "error",
             "message": "Could not read saved session",
             "platform": settings.get("platform", "steam"),
-        }
+        })
 
     if not verify_remote:
         return {
@@ -1186,7 +1323,7 @@ def check_shift_session(session=None, verify_remote=True):
 
     try:
         r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
-        if r.status_code == 200 and "sh_signed_in" in r.text:
+        if _is_shift_response_signed_in(r):
             return {
                 "signed_in": True,
                 "has_saved_cookies": True,
@@ -1195,13 +1332,13 @@ def check_shift_session(session=None, verify_remote=True):
                 "platform": settings.get("platform", "steam"),
             }
         s.cookies.clear()
-        return {
+        return _try_browser_fallback({
             "signed_in": False,
             "has_saved_cookies": True,
             "status": "expired",
             "message": "Saved SHiFT session expired — please sign in again",
             "platform": settings.get("platform", "steam"),
-        }
+        })
     except Exception as e:
         return {
             "signed_in": False,
@@ -1220,7 +1357,7 @@ def import_shift_cookies(raw_text, session=None):
         return {"ok": False, "message": "Could not parse cookies. Export JSON from Cookie Editor or paste a Cookie header string."}
     try:
         r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
-        if r.status_code == 200 and "sh_signed_in" in r.text:
+        if _is_shift_response_signed_in(r):
             _save_shift_cookies(s, _cookie_path())
             settings = _load_settings()
             settings["logged_in"] = True
@@ -1232,17 +1369,30 @@ def import_shift_cookies(raw_text, session=None):
         return {"ok": False, "message": f"Verification request failed ({type(e).__name__})."}
 
 def try_browser_cookie_login(session=None):
-    """Attempt automatic browser cookie import (Chrome/Edge on macOS) and verify."""
+    """Attempt automatic browser cookie import (Chrome/Edge/Brave/Arc/Vivaldi/Firefox on macOS) and verify."""
     s = session or _make_session()
     s.cookies.clear()
-    cookies = _read_browser_cookies("shift.gearboxsoftware.com")
+    diag = {}
+    cookies = _read_browser_cookies("shift.gearboxsoftware.com", status_out=diag)
     if not cookies:
-        return {"ok": False, "message": "No SHiFT cookies found in Chrome or Edge. Sign in on shift.gearboxsoftware.com or paste cookies manually."}
+        if diag.get("reason") == "permission_denied":
+            bnames = ", ".join(diag.get("browsers") or ["browser"])
+            return {
+                "ok": False,
+                "message": f"macOS blocked reading {bnames} cookies (System Settings -> Privacy & Security -> Full Disk Access). Use 'Sign in on SHiFT.com' or 'Paste Cookies' instead — no system permissions needed.",
+            }
+        if diag.get("reason") == "keychain_denied":
+            bnames = ", ".join(diag.get("browsers") or ["browser"])
+            return {
+                "ok": False,
+                "message": f"macOS Keychain access for {bnames} Safe Storage was cancelled or timed out. Use 'Sign in on SHiFT.com' or 'Paste Cookies' instead.",
+            }
+        return {"ok": False, "message": "No SHiFT cookies found in Chrome/Edge/Brave/Arc/Firefox. Use 'Sign in on SHiFT.com' or 'Paste Cookies' instead."}
     for name, value in cookies.items():
         s.cookies.set(name, value, domain="shift.gearboxsoftware.com")
     try:
         r = s.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
-        if r.status_code == 200 and "sh_signed_in" in r.text:
+        if _is_shift_response_signed_in(r):
             _save_shift_cookies(s, _cookie_path())
             settings = _load_settings()
             settings["logged_in"] = True
