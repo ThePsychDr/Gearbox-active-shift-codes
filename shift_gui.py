@@ -1230,11 +1230,22 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="session-top">
             <div class="session-msg" id="session-msg">No saved SHiFT session detected locally.</div>
             <div class="session-btns">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-shift-login" title="Open Gearbox's official SHiFT sign-in page (PSN, Xbox, Steam, Epic, Nintendo, 2K, Google, or Email)">Sign in on SHiFT.com</button>
               <button type="button" class="btn btn-sm" id="btn-check-session">Check Session</button>
-              <a class="btn btn-sm" href="https://shift.gearboxsoftware.com/home" target="_blank" rel="noopener noreferrer">Open SHiFT Login ↗</a>
-              <button type="button" class="btn btn-sm" id="btn-browser-cookies" hidden>Import from Chrome / Edge</button>
+              <a class="btn btn-sm" id="btn-open-shift-ext" href="https://shift.gearboxsoftware.com/account" target="_blank" rel="noopener noreferrer">Open SHiFT ↗</a>
+              <button type="button" class="btn btn-sm" id="btn-browser-cookies" hidden>Import Browser</button>
               <button type="button" class="btn btn-sm btn-ghost" id="btn-toggle-paste">Paste Cookies</button>
               <button type="button" class="btn btn-sm btn-danger" id="btn-logout" hidden>Sign Out</button>
+            </div>
+          </div>
+
+          <div class="session-hint" id="session-login-hint" style="font-size:0.78rem; color:var(--text-dim);">
+            Supports PSN, Xbox, Steam, Epic, Nintendo, 2K, Google &amp; Email directly on Gearbox's official login page — this app never asks for your password.
+          </div>
+
+          <div class="cookie-import" id="browser-login-help" hidden>
+            <div style="font-size:0.81rem; color:var(--text-muted); line-height:1.45;">
+              <strong>Browser sign-in steps:</strong> Sign in on the official <code>shift.gearboxsoftware.com</code> tab (PSN, Xbox, Steam, Epic, Nintendo, 2K, Google, or Email), then click <strong>Import Browser</strong> (macOS) or <strong>Paste Cookies</strong> below. Your session cookie is stored locally only (<code>0600</code>).
             </div>
           </div>
 
@@ -1561,6 +1572,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         badge.className = "status-dot online";
         $("btn-logout").hidden = false;
         $("cookie-import").hidden = true;
+        if ($("browser-login-help")) $("browser-login-help").hidden = true;
       } else if (info && info.status === "expired") {
         badge.textContent = "Session Expired";
         badge.className = "status-dot expired";
@@ -1782,9 +1794,57 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     $("btn-export-json").addEventListener("click", exportJson);
 
-    $("btn-check-session").addEventListener("click", () => checkSession(true, true));
+    function hasNativeShiftLogin() {
+      return Boolean(
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.shiftLogin
+      );
+    }
+
+    window.__shiftNativeLoginStatus = function(payload) {
+      if (!payload || typeof payload !== "object") return;
+      if (payload.state === "signed_in") {
+        updateSessionUI({
+          signed_in: true,
+          status: "signed_in",
+          message: payload.message || "Signed in on SHiFT.com (session verified & saved locally).",
+        });
+      } else if (payload.state === "opened") {
+        $("session-msg").textContent = payload.message || "Sign in on the Gearbox SHiFT window (PSN, Xbox, Steam, Epic, or Email)...";
+      } else if (payload.state === "verifying") {
+        $("session-msg").textContent = payload.message || "Verifying SHiFT session...";
+      } else if (payload.state === "closed") {
+        if (!state.signedIn) {
+          $("session-msg").textContent = payload.message || "SHiFT sign-in window closed.";
+        }
+      } else if (payload.state === "error") {
+        if (!state.signedIn) {
+          $("session-msg").textContent = payload.message || "Could not verify SHiFT sign-in.";
+        }
+      }
+    };
+
+    $("btn-check-session").addEventListener("click", () => checkSession(true, false));
+    $("btn-shift-login").addEventListener("click", () => {
+      $("cookie-import").hidden = true;
+      if (hasNativeShiftLogin()) {
+        $("browser-login-help").hidden = true;
+        $("session-msg").textContent = "Opening official Gearbox SHiFT sign-in window...";
+        window.webkit.messageHandlers.shiftLogin.postMessage({
+          action: "open",
+          csrfToken: CONFIG.csrfToken,
+          apiBase: window.location.origin,
+        });
+      } else {
+        window.open("https://shift.gearboxsoftware.com/account", "_blank", "noopener,noreferrer");
+        $("browser-login-help").hidden = false;
+        $("session-msg").textContent = "Sign in on the SHiFT.com tab, then click Import Browser or Paste Cookies.";
+      }
+    });
     $("btn-toggle-paste").addEventListener("click", () => {
       $("cookie-import").hidden = !$("cookie-import").hidden;
+      if (!$("cookie-import").hidden) $("browser-login-help").hidden = true;
     });
 
     $("btn-import-cookies").addEventListener("click", async () => {
@@ -1833,6 +1893,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           headers: apiHeaders(),
           body: JSON.stringify({}),
         });
+        if (hasNativeShiftLogin()) {
+          window.webkit.messageHandlers.shiftLogin.postMessage({ action: "clearCookies" });
+        }
         updateSessionUI({ signed_in: false, status: "not_signed_in", message: "Signed out and cleared local session cookies." });
       } catch (_) {
         $("session-msg").textContent = "Could not reach local SHiFT Finder server.";
@@ -1851,6 +1914,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // ── Boot ─────────────────────────────────────────────────
     async function init() {
+      if (hasNativeShiftLogin()) {
+        $("btn-shift-login").textContent = "Sign in on SHiFT.com (PSN / Xbox / Steam / Epic / Email)";
+        $("btn-open-shift-ext").hidden = true;
+      }
       if (CONFIG.isMac) {
         $("btn-browser-cookies").hidden = false;
       }
@@ -2017,6 +2084,22 @@ def make_handler(gui_state, default_game="bl4"):
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
                 self._send_json({"job_id": job_id, "status": "running"})
+                return
+
+            if path == "/api/shift/save-session":
+                res = sc.save_shift_session_cookies(
+                    body.get("cookies"),
+                    session=gui_state.shift_session,
+                )
+                if res.get("ok"):
+                    status = HTTPStatus.OK
+                elif res.get("status") == "error":
+                    status = HTTPStatus.BAD_GATEWAY
+                elif not body.get("cookies"):
+                    status = HTTPStatus.BAD_REQUEST
+                else:
+                    status = HTTPStatus.UNAUTHORIZED
+                self._send_json(res, status)
                 return
 
             if path == "/api/session/import":

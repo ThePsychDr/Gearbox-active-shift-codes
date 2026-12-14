@@ -374,6 +374,112 @@ class TestGuiHttpServer(unittest.TestCase):
         self.assertEqual(res["sources_failed"], 1)
         self.assertIn("3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36", res["active"])
 
+    def test_official_shift_web_login_ui_and_no_password_form(self):
+        status, _, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertNotIn('type="password"', body)
+        self.assertIn("btn-shift-login", body)
+        self.assertIn("window.webkit.messageHandlers.shiftLogin", body)
+        self.assertIn("__shiftNativeLoginStatus", body)
+
+        code, data = self._post(
+            "/api/unknown-endpoint",
+            {},
+            token=self.state.csrf_token,
+        )
+        self.assertEqual(code, 404)
+        self.assertIn("Not found", data["error"])
+
+    def test_save_shift_session_rejects_guest_cookies_and_non_shift_domains(self):
+        import tempfile
+
+        class FakeResp:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+
+        with tempfile.TemporaryDirectory() as td:
+            cookie_file = Path(td) / "session.json"
+            settings_file = Path(td) / "settings.json"
+
+            # 1. Requires CSRF token
+            code, data = self._post(
+                "/api/shift/save-session",
+                {"cookies": [{"name": "_session_id", "value": "guest123", "domain": "shift.gearboxsoftware.com"}]},
+                token=None,
+            )
+            self.assertEqual(code, 403)
+
+            # 2. Rejects third-party OAuth cookies (e.g. Sony PSN) without any SHiFT cookies
+            with mock.patch.object(sc, "_cookie_path", return_value=cookie_file):
+                code, data = self._post(
+                    "/api/shift/save-session",
+                    {
+                        "cookies": [
+                            {"name": "npsso", "value": "secret-sony-token", "domain": ".ca.account.sony.com"},
+                            {"name": "steamLoginSecure", "value": "secret-steam", "domain": "steamcommunity.com"},
+                        ]
+                    },
+                    token=self.state.csrf_token,
+                )
+                self.assertEqual(code, 401)
+                self.assertFalse(data["ok"])
+                self.assertFalse(data["signed_in"])
+                self.assertFalse(cookie_file.exists())
+
+            # 3. Rejects anonymous guest _session_id cookie when /account redirects (302)
+            fake_session = sc._make_session()
+            with (
+                mock.patch.object(sc, "_cookie_path", return_value=cookie_file),
+                mock.patch.object(sc, "_make_session", return_value=fake_session),
+                mock.patch.object(fake_session, "get", return_value=FakeResp(302, "Redirecting to /home")),
+            ):
+                code, data = self._post(
+                    "/api/shift/save-session",
+                    {
+                        "cookies": [
+                            {"name": "_session_id", "value": "anon_guest_cookie", "domain": "shift.gearboxsoftware.com"}
+                        ]
+                    },
+                    token=self.state.csrf_token,
+                )
+                self.assertEqual(code, 401)
+                self.assertFalse(data["ok"])
+                self.assertFalse(data["signed_in"])
+                self.assertFalse(cookie_file.exists())
+
+            # 4. Accepts verified signed-in cookies, strips non-SHiFT domains, saves with 0600 perms
+            verified_session = sc._make_session()
+            with (
+                mock.patch.object(sc, "_cookie_path", return_value=cookie_file),
+                mock.patch.object(sc, "SETTINGS_PATH", settings_file),
+                mock.patch.object(sc, "_make_session", return_value=verified_session),
+                mock.patch.object(
+                    verified_session,
+                    "get",
+                    return_value=FakeResp(200, '<body class="sh_signed_in"><a href="/logout">Sign Out</a></body>'),
+                ),
+            ):
+                code, data = self._post(
+                    "/api/shift/save-session",
+                    {
+                        "cookies": [
+                            {"name": "npsso", "value": "do-not-save", "domain": ".ca.account.sony.com"},
+                            {"name": "_session_id", "value": "real_auth_sess", "domain": "shift.gearboxsoftware.com"},
+                            {"name": "si", "value": "real_si_token", "domain": ".shift.gearboxsoftware.com"},
+                        ]
+                    },
+                    token=self.state.csrf_token,
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["signed_in"])
+                self.assertTrue(cookie_file.exists())
+                self.assertEqual(cookie_file.stat().st_mode & 0o777, 0o600)
+                saved = json.loads(cookie_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved, {"_session_id": "real_auth_sess", "si": "real_si_token"})
+                self.assertNotIn("npsso", saved)
+
     def test_tcc_permission_error_points_to_official_shift_signin(self):
         def fake_read(domain, status_out=None):
             if isinstance(status_out, dict):
@@ -387,6 +493,7 @@ class TestGuiHttpServer(unittest.TestCase):
             self.assertIn("macOS blocked reading Google Chrome cookies", res["message"])
             self.assertIn("Full Disk Access", res["message"])
             self.assertIn("Sign in on SHiFT.com", res["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

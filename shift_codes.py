@@ -1368,6 +1368,93 @@ def import_shift_cookies(raw_text, session=None):
     except Exception as e:
         return {"ok": False, "message": f"Verification request failed ({type(e).__name__})."}
 
+def _filter_shift_cookies(cookies_payload):
+    """Extract only Gearbox SHiFT cookies from a list of cookie dicts or a {name: value} dict."""
+    filtered = {}
+    specific = set()
+
+    if isinstance(cookies_payload, dict):
+        for name, value in cookies_payload.items():
+            k = str(name or "").strip()
+            v = str(value or "")
+            if k and v:
+                filtered[k] = v
+        return filtered
+
+    if isinstance(cookies_payload, list):
+        for item in cookies_payload:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            value = str(item.get("value") or "")
+            if not name or not value:
+                continue
+            raw_dom = item.get("domain")
+            dom = str(raw_dom if raw_dom is not None else "shift.gearboxsoftware.com").strip().lower().lstrip(".")
+            is_shift_host = (dom == "shift.gearboxsoftware.com" or dom.endswith(".shift.gearboxsoftware.com"))
+            is_gearbox_root = (dom == "gearboxsoftware.com")
+            if not (is_shift_host or is_gearbox_root):
+                continue
+            # Prefer exact shift.gearboxsoftware.com cookies over broader .gearboxsoftware.com ones
+            if is_shift_host or name not in specific:
+                filtered[name] = value
+                if is_shift_host:
+                    specific.add(name)
+        return filtered
+
+    return filtered
+
+
+def save_shift_session_cookies(cookies_payload, session=None):
+    """Verify captured SHiFT.com browser/webview cookies and save them locally (0600) only if signed in."""
+    filtered = _filter_shift_cookies(cookies_payload)
+    if not filtered:
+        return {
+            "ok": False,
+            "signed_in": False,
+            "status": "not_signed_in",
+            "message": "No shift.gearboxsoftware.com cookies received.",
+        }
+
+    probe = _make_session()
+    for name, value in filtered.items():
+        probe.cookies.set(name, value, domain="shift.gearboxsoftware.com")
+
+    try:
+        r = probe.get(f"{SHIFT_BASE}/account", timeout=15, allow_redirects=False)
+        if _is_shift_response_signed_in(r):
+            _save_shift_cookies(probe, _cookie_path())
+            settings = _load_settings()
+            settings["logged_in"] = True
+            _save_settings(settings)
+            if session is not None:
+                session.cookies.clear()
+                for c in probe.cookies:
+                    if "shift" in (c.domain or ""):
+                        session.cookies.set(c.name, c.value, domain="shift.gearboxsoftware.com")
+            return {
+                "ok": True,
+                "signed_in": True,
+                "has_saved_cookies": True,
+                "status": "signed_in",
+                "message": f"Signed in on SHiFT.com ({len(filtered)} cookies verified & saved locally with 0600 permissions).",
+                "platform": settings.get("platform", "steam"),
+            }
+        return {
+            "ok": False,
+            "signed_in": False,
+            "status": "not_signed_in",
+            "message": "Not signed in to SHiFT yet (guest or expired session cookie).",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "signed_in": False,
+            "status": "error",
+            "message": f"Verification request failed ({type(e).__name__}).",
+        }
+
+
 def try_browser_cookie_login(session=None):
     """Attempt automatic browser cookie import (Chrome/Edge/Brave/Arc/Vivaldi/Firefox on macOS) and verify."""
     s = session or _make_session()
