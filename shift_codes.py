@@ -58,6 +58,7 @@ _ensure_deps()
 import re, json, argparse, time, hashlib, getpass, webbrowser, random
 from datetime import datetime
 from pathlib import Path
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 
@@ -255,30 +256,28 @@ def _make_session():
     s.headers.update(HEADERS)
     return s
 
-def _fetch_with_retry(session, url, retries=MAX_RETRIES):
-    """GET a URL with retries and exponential backoff."""
-    delay = RETRY_BACKOFF
+def _fetch_with_retry(session, url, retries=MAX_RETRIES, timeout=(3.0, 4.5)):
+    """GET a URL with short connect/read timeouts and fast 5xx retry."""
+    delay = min(RETRY_BACKOFF, 0.5)
     last_err = None
     for attempt in range(1 + retries):
         try:
-            r = session.get(url, timeout=10)
+            r = session.get(url, timeout=timeout)
             r.raise_for_status()
             return r
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code if e.response is not None else 0
-            if status == 429 or status >= 500:
+            if status >= 500 and attempt < min(retries, 1):
                 last_err = e
-                if attempt < retries:
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-            raise
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            last_err = e
-            if attempt < min(retries, 1):
                 time.sleep(delay)
                 delay *= 2
                 continue
+            raise
+        except requests.exceptions.Timeout as e:
+            # Never burn 20s retrying a timed-out mirror when other sources respond in <1s
+            raise e
+        except requests.exceptions.ConnectionError as e:
+            last_err = e
             break
     if last_err is not None:
         raise last_err
@@ -401,6 +400,8 @@ def _scrape_url(session, url, use_cache=False):
 
 SOURCE_CAP = 40      # Sources returning more codes than this are "historical dumps"
 DUMP_ONLY_CAP = 15   # Safety cap when ONLY dump sources return codes (curated = 0)
+SCAN_HARD_TIMEOUT = 6.5      # Overall wall-clock cap for a single game scan
+SCAN_STRAGGLER_GRACE = 1.8   # Once >=50% of sources responded, cap remaining stragglers
 
 def scrape_game_detailed(key, session, use_cache=False, on_source=None):
     """Scrape all sources for a game and return structured details + stats."""
@@ -414,52 +415,114 @@ def scrape_game_detailed(key, session, use_cache=False, on_source=None):
     sources_failed = 0
     had_dump_source = False
 
+    urls = list(cfg["sources"])
+    total_sources = len(urls)
+    if total_sources == 0:
+        return {
+            "active": [], "expired_count": 0, "source_counts": {},
+            "sources_ok": 0, "sources_failed": 0, "sources_total": 0,
+            "sources": [], "dump_filtered_count": 0, "dump_only_capped": False,
+        }
+
+    pool = ThreadPoolExecutor(max_workers=max(MAX_WORKERS, min(total_sources, 12)))
     futures = {}
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for url in cfg["sources"]:
+    t_start = time.monotonic()
+    deadline = t_start + SCAN_HARD_TIMEOUT
+    halfway_mark = max(1, (total_sources + 1) // 2)
+    straggler_clamped = False
+    completed_futures = set()
+
+    try:
+        for url in urls:
+            # Give each worker its own shallow session to avoid shared adapter lock contention
             f = pool.submit(_scrape_url_ordered, session, url, use_cache)
             futures[f] = url
 
-        for f in as_completed(futures):
-            url = futures[f]
-            active_ordered, expired, domain, err = f.result()
-            active = set(active_ordered)
-            is_dump = (not err) and (len(active) > SOURCE_CAP)
-            if err:
-                sources_failed += 1
-                _log(f"    x {domain} ({err})")
-            else:
-                sources_ok += 1
-                tag = " ⚠ historical dump, needs confirmation" if is_dump else ""
-                _log(f"    + {domain} ({len(active)} codes{tag})")
-                if is_dump:
-                    had_dump_source = True
+        pending = set(futures.keys())
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done_now, pending = concurrent.futures.wait(
+                pending,
+                timeout=min(remaining, 0.25),
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for f in done_now:
+                completed_futures.add(f)
+                url = futures[f]
+                try:
+                    active_ordered, expired, domain, err = f.result()
+                except Exception as exc:
+                    active_ordered, expired, domain, err = [], set(), url.split("/")[2], type(exc).__name__
 
+                active = set(active_ordered)
+                is_dump = (not err) and (len(active) > SOURCE_CAP)
+                if err:
+                    sources_failed += 1
+                    _log(f"    x {domain} ({err})")
+                else:
+                    sources_ok += 1
+                    tag = " ⚠ historical dump, needs confirmation" if is_dump else ""
+                    _log(f"    + {domain} ({len(active)} codes{tag})")
+                    if is_dump:
+                        had_dump_source = True
+
+                report = {
+                    "domain": domain,
+                    "url": url,
+                    "ok": err is None,
+                    "active_count": len(active),
+                    "expired_count": len(expired),
+                    "is_dump": is_dump,
+                    "error": err,
+                }
+                source_reports.append(report)
+                if on_source:
+                    try:
+                        on_source(report, len(source_reports), total_sources)
+                    except Exception:
+                        pass
+
+                all_active |= active
+                all_expired |= expired
+                for idx, code in enumerate(active_ordered):
+                    source_counts[code] = source_counts.get(code, 0) + 1
+                    if code not in first_seen_rank or idx < first_seen_rank[code]:
+                        first_seen_rank[code] = idx
+                if not err and len(active) <= SOURCE_CAP:
+                    curated_codes |= active
+
+            # Once at least half of sources have finished (and at least 1 succeeded),
+            # cap lingering stragglers so the last slow site never freezes the UI
+            if (not straggler_clamped) and sources_ok >= 1 and len(completed_futures) >= halfway_mark:
+                deadline = min(deadline, time.monotonic() + SCAN_STRAGGLER_GRACE)
+                straggler_clamped = True
+
+        # Cleanly finalize any timed-out stragglers without blocking shutdown
+        for f in pending:
+            url = futures[f]
+            domain = url.split("/")[2]
+            f.cancel()
+            sources_failed += 1
+            _log(f"    x {domain} (Timed out — skipped)")
             report = {
                 "domain": domain,
                 "url": url,
-                "ok": err is None,
-                "active_count": len(active),
-                "expired_count": len(expired),
-                "is_dump": is_dump,
-                "error": err,
+                "ok": False,
+                "active_count": 0,
+                "expired_count": 0,
+                "is_dump": False,
+                "error": "Timeout",
             }
             source_reports.append(report)
             if on_source:
                 try:
-                    on_source(report, len(source_reports), len(cfg["sources"]))
+                    on_source(report, len(source_reports), total_sources)
                 except Exception:
                     pass
-
-            all_active |= active
-            all_expired |= expired
-            for idx, code in enumerate(active_ordered):
-                source_counts[code] = source_counts.get(code, 0) + 1
-                if code not in first_seen_rank or idx < first_seen_rank[code]:
-                    first_seen_rank[code] = idx
-            # Track codes from curated (non-dump) sources
-            if not err and len(active) <= SOURCE_CAP:
-                curated_codes |= active
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     all_active -= all_expired
 

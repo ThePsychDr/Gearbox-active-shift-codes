@@ -290,6 +290,37 @@ class TestGuiHttpServer(unittest.TestCase):
         for flag in ("--gui", "--auto", "--copy", "--json", "--cache", "--redeem", "--platform", "--reset-history"):
             self.assertIn(flag, proc.stdout)
 
+    def test_scrape_game_cuts_off_slow_straggler_source(self):
+        fake_games = {
+            "bl4": {
+                "name": "Borderlands 4",
+                "sources": [
+                    "https://fast1.example/bl4",
+                    "https://fast2.example/bl4",
+                    "https://hung.example/bl4",
+                ],
+            }
+        }
+
+        def fake_scrape(session, url, use_cache=False):
+            if "hung.example" in url:
+                time.sleep(5.0)
+                return [], set(), "hung.example", "Timeout"
+            return ["3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36"], set(), url.split("/")[2], None
+
+        t0 = time.monotonic()
+        with (
+            mock.patch.dict(sc.GAMES, fake_games, clear=False),
+            mock.patch.object(sc, "_scrape_url_ordered", side_effect=fake_scrape),
+            mock.patch.object(sc, "SCAN_STRAGGLER_GRACE", 0.25),
+            mock.patch.object(sc, "SCAN_HARD_TIMEOUT", 1.0),
+        ):
+            res = sc.scrape_game_detailed("bl4", sc._make_session(), use_cache=False)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(res["sources_ok"], 2)
+        self.assertEqual(res["sources_failed"], 1)
+        self.assertIn("3HX3J-RJWSJ-CFBBC-3BJ3B-RWZ36", res["active"])
 
 if __name__ == "__main__":
     unittest.main()
